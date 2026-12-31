@@ -1,0 +1,903 @@
+name: Sexta-feira APK
+on: [push, workflow_dispatch]
+jobs:
+  apk:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 17
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.7'
+      - uses: actions/cache@v4
+        with:
+          path: ~/.android/debug.keystore
+          key: chave-friday-v1
+      - name: Criar projeto
+        run: |
+          mkdir -p app/src/main/java/br/sextafeira 
+
+          cat > settings.gradle <<'EOF'
+          pluginManagement { repositories { google(); mavenCentral(); gradlePluginPortal() } }
+          dependencyResolutionManagement { repositories { google(); mavenCentral() } }
+          rootProject.name = 'sextafeira'
+          include ':app'
+          EOF
+
+          cat > app/build.gradle <<'EOF'
+          plugins { id 'com.android.application' version '8.5.2' }
+          android {
+              namespace 'br.sextafeira'
+              compileSdk 34
+              defaultConfig {
+                  applicationId 'br.sextafeira'
+                  minSdk 28
+                  targetSdk 34
+                  versionCode 1
+                  versionName '1.0'
+              }
+          }
+          EOF
+
+          cat > app/src/main/AndroidManifest.xml <<'EOF'
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+              <uses-permission android:name="android.permission.INTERNET"/>
+              <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE"/>
+              <uses-permission android:name="android.permission.POST_NOTIFICATIONS"/>
+              <uses-permission android:name="com.android.alarm.permission.SET_ALARM"/>
+              <uses-permission android:name="android.permission.RECORD_AUDIO"/>
+              <uses-permission android:name="android.permission.WAKE_LOCK"/>
+              <uses-permission android:name="android.permission.FOREGROUND_SERVICE"/>
+              <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MICROPHONE"/>
+              <queries>
+                  <intent><action android:name="android.speech.RecognitionService"/></intent>
+                  <intent>
+                      <action android:name="android.intent.action.MAIN"/>
+                      <category android:name="android.intent.category.LAUNCHER"/>
+                  </intent>
+              </queries>
+              <application android:label="F.R.I.D.A.Y." android:allowBackup="false" android:theme="@android:style/Theme.Material.NoActionBar">
+                  <activity android:name=".MainActivity" android:exported="true" android:launchMode="singleTask" android:windowSoftInputMode="adjustResize">
+                      <intent-filter>
+                          <action android:name="android.intent.action.MAIN"/>
+                          <category android:name="android.intent.category.LAUNCHER"/>
+                      </intent-filter>
+                  </activity>
+                  <service android:name=".Escuta" android:exported="false" android:foregroundServiceType="microphone"/>
+              </application>
+          </manifest>
+          EOF
+
+          cat > app/src/main/java/br/sextafeira/MainActivity.java <<'EOF'
+          package br.sextafeira;
+          import android.app.*;
+          import android.content.*;
+          import android.content.pm.*;
+          import android.graphics.*;
+          import android.graphics.drawable.GradientDrawable;
+          import android.os.*;
+          import android.provider.AlarmClock;
+          import android.hardware.camera2.CameraCharacteristics;
+          import android.hardware.camera2.CameraManager;
+          import android.media.AudioManager;
+          import android.net.Uri;
+          import android.net.ConnectivityManager;
+          import android.provider.MediaStore;
+          import android.provider.Settings;
+          import android.speech.RecognizerIntent;
+          import android.speech.tts.TextToSpeech;
+          import android.text.InputType;
+          import android.view.*;
+          import android.widget.*;
+          import org.json.*;
+          import java.io.*;
+          import java.net.*;
+          import java.text.*;
+          import java.util.*;
+          import java.util.regex.*;
+          
+          public class MainActivity extends Activity {
+              private TextToSpeech voz;
+              private TextView conversa, estado;
+              private ScrollView rolagem;
+              private LinearLayout tela;
+              private Orbe orbe;
+              private SharedPreferences dados;
+              private JSONArray historico;
+              private boolean microfone = true, ocupado = false;
+              static boolean visivel = false;
+              private boolean pediuMic = false;
+              @Override protected void onResume() {
+                  super.onResume();
+                  visivel = true;
+                  if (plano(this) != 25 || tela.getVisibility() != View.VISIBLE || Escuta.ligada) return;
+                  if (checkSelfPermission("android.permission.RECORD_AUDIO") == PackageManager.PERMISSION_GRANTED) {
+                      startForegroundService(new Intent(this, Escuta.class));
+                      situacao("DIGA: SEXTA-FEIRA ATIVAR", 0);
+                  } else if (!pediuMic) {
+                      pediuMic = true;
+                      requestPermissions(new String[]{"android.permission.RECORD_AUDIO"}, 4);
+                  }
+              }
+              @Override protected void onPause() { super.onPause(); visivel = false; }
+          
+              @Override protected void onCreate(Bundle b) {
+                  super.onCreate(b);
+                  dados = getSharedPreferences("friday", MODE_PRIVATE);
+                  try { historico = new JSONArray(dados.getString("historico", "[]")); }
+                  catch (JSONException e) { historico = new JSONArray(); }
+                  for (int i = historico.length() - 1; i >= 0; i--)
+                      if (historico.optJSONObject(i).toString().contains("\"text\":\"Erro ")) historico.remove(i);
+                  getWindow().setStatusBarColor(0xFF020817);
+                  getWindow().setNavigationBarColor(0xFF020817);
+                  tela = coluna();
+                  tela.setBackgroundColor(0xFF020817);
+                  tela.setPadding(30, 30, 30, 30);
+          
+                  LinearLayout painel = new LinearLayout(this);
+                  painel.addView(botao("Chave", v -> pedirChave()), peso());
+                  if (plano(this) == 15) painel.addView(botao("Sempre ouvindo", v -> alternarEscuta()), peso());
+                  if (plano(this) == 1) painel.addView(botao("Planos", v -> telaPagamento()), peso());
+                  tela.addView(painel);
+          
+                  orbe = new Orbe(this);
+                  tela.addView(orbe, new LinearLayout.LayoutParams(-1, 0, 1));
+                  orbe.setOnLongClickListener(v -> { administrador(); return true; });
+                  estado = rotulo(14, 0xFF38E1FF);
+                  estado.setGravity(Gravity.CENTER);
+                  tela.addView(estado);
+                  conversa = rotulo(17, 0xFFCFE4FF);
+                  rolagem = new ScrollView(this);
+                  rolagem.addView(conversa);
+                  tela.addView(rolagem, new LinearLayout.LayoutParams(-1, 0, 1));
+          
+                  EditText campo = new EditText(this);
+                  campo.setHint("Escreva aqui");
+                  campo.setTextColor(Color.WHITE);
+                  campo.setHintTextColor(0xFF6B86B0);
+                  tela.addView(campo);
+                  LinearLayout barra = new LinearLayout(this);
+                  barra.addView(botao("Enviar", v -> {
+                      String t = campo.getText().toString().trim();
+                      if (!t.isEmpty() && !ocupado) { campo.setText(""); comando(t); }
+                  }), peso());
+                  tela.addView(barra);
+                  setContentView(tela);
+          
+                  voz = new TextToSpeech(this, s -> {
+                      if (s == TextToSpeech.SUCCESS) voz.setLanguage(new Locale("pt", "BR"));
+                  });
+                  mostrar();
+                  situacao("ONLINE", 0);
+                  if (plano(this) == 0) telaPagamento();
+                  if (Build.VERSION.SDK_INT >= 33) requestPermissions(new String[]{"android.permission.POST_NOTIFICATIONS"}, 3);
+                  KeyguardManager k = getSystemService(KeyguardManager.class);
+                  Intent senha = k.createConfirmDeviceCredentialIntent("F.R.I.D.A.Y.", "Só o dono pode usar");
+                  if (senha != null) {
+                      tela.setVisibility(View.INVISIBLE);
+                      startActivityForResult(senha, 2);
+                  } else if (plano() == 0) mostrarPlanos();
+              }
+          
+              private LinearLayout coluna() {
+                  LinearLayout l = new LinearLayout(this);
+                  l.setOrientation(LinearLayout.VERTICAL);
+                  return l;
+              }
+              private LinearLayout.LayoutParams peso() {
+                  LinearLayout.LayoutParams p = new LinearLayout.LayoutParams(0, -2, 1);
+                  p.setMargins(6, 6, 6, 6);
+                  return p;
+              }
+              private TextView rotulo(int tamanho, int cor) {
+                  TextView t = new TextView(this);
+                  t.setTextSize(tamanho);
+                  t.setTextColor(cor);
+                  t.setPadding(10, 10, 10, 10);
+                  return t;
+              }
+              private Button botao(String nome, View.OnClickListener acao) {
+                  Button x = new Button(this);
+                  x.setText(nome);
+                  x.setAllCaps(false);
+                  x.setTextSize(13);
+                  x.setTextColor(Color.WHITE);
+                  GradientDrawable g = new GradientDrawable();
+                  g.setColor(0xFF0B3A73);
+                  g.setStroke(2, 0xFF38E1FF);
+                  g.setCornerRadius(60);
+                  x.setBackground(g);
+                  x.setMinWidth(0);
+                  x.setMinimumWidth(0);
+                  x.setOnClickListener(acao);
+                  return x;
+              }
+          
+              private void situacao(String s, float energia) {
+                  estado.setText(s);
+                  orbe.energia = energia;
+              }
+          
+              private void ouvir() {
+                  
+                  if (ocupado) return;
+                  voz.stop();
+                  situacao("OUVINDO", 1);
+                  Intent i = new Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH);
+                  i.putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM);
+                  i.putExtra(RecognizerIntent.EXTRA_LANGUAGE, "pt-BR");
+                  if (getSystemService(ConnectivityManager.class).getActiveNetwork() == null)
+                      i.putExtra(RecognizerIntent.EXTRA_PREFER_OFFLINE, true);
+                  try { startActivityForResult(i, 1); }
+                  catch (Exception e) { situacao("SEM RECONHECIMENTO DE VOZ", 0); }
+              }
+          
+              @Override protected void onActivityResult(int pedido, int resultado, Intent d) {
+                  super.onActivityResult(pedido, resultado, d);
+                  if (pedido == 2) {
+                      if (resultado == RESULT_OK) { tela.setVisibility(View.VISIBLE); if (plano() == 0) mostrarPlanos(); }
+                      else finish();
+                  } else if (pedido == 1) {
+                      situacao("ONLINE", 0);
+                      if (resultado == RESULT_OK && d != null) {
+                          ArrayList<String> r = d.getStringArrayListExtra(RecognizerIntent.EXTRA_RESULTS);
+                          if (r != null && !r.isEmpty()) comando(r.get(0));
+                      }
+                  }
+              }
+          
+              static String limpar(String s) {
+                  return Normalizer.normalize(s.toLowerCase(), Normalizer.Form.NFD)
+                      .replaceAll("\\p{M}", "").replace("-", " ").trim();
+              }
+          
+              private void comando(String frase) {
+                  registrar("user", frase);
+                  String c = limpar(frase).replaceFirst("^(friday|sexta feira)[ ,]*", "").replaceAll("[?!.]+$", "");
+                  if (plano() == 0) { responder("Escolha um plano para continuar."); mostrarPlanos(); return; }
+                  if (plano() < 2 && c.matches("(timer|cronometro|lembrete|alarme|ligar para|pesquisar|pesquise).*")) {
+                      responder("Essa função é do plano Completo.");
+                      return;
+                  }
+                  Matcher timer = Pattern.compile("^(?:timer|cronometro) (?:de )?(\\d{1,3}) minutos?$").matcher(c);
+                  Matcher lembrete = Pattern.compile("^(?:lembrete|alarme) (?:as |para as )?(\\d{1,2})(?::|h| e )?(\\d{2})?(?: horas)? ?(.*)$").matcher(c);
+                  if (c.matches("(ligar|liga|ligue|acender|acende|acenda)( a)? lanterna")) {
+                      lanterna(true);
+                  } else if (c.matches("(desligar|desliga|desligue|apagar|apaga|apague)( a)? lanterna")) {
+                      lanterna(false);
+                  } else if (c.matches("(aumentar|aumenta|aumente)( o)? (volume|som)")) {
+                      volume(AudioManager.ADJUST_RAISE, "Volume aumentado.");
+                  } else if (c.matches("(diminuir|diminui|diminua|abaixar|abaixa|abaixe)( o)? (volume|som)")) {
+                      volume(AudioManager.ADJUST_LOWER, "Volume diminuído.");
+                  } else if (c.matches("(pausar|pausa|tocar|toca|continuar|continua)( a)? musica")) {
+                      AudioManager am = getSystemService(AudioManager.class);
+                      int tecla = c.startsWith("pausa") ? KeyEvent.KEYCODE_MEDIA_PAUSE : KeyEvent.KEYCODE_MEDIA_PLAY;
+                      am.dispatchMediaKeyEvent(new KeyEvent(KeyEvent.ACTION_DOWN, tecla));
+                      am.dispatchMediaKeyEvent(new KeyEvent(KeyEvent.ACTION_UP, tecla));
+                      responder("Comando enviado ao player.");
+                  } else if (c.matches(".*(wifi|wi fi|internet)$") && c.matches("(ligar|liga|desligar|desliga|abrir|abre) .*")) {
+                      painel(Settings.Panel.ACTION_INTERNET_CONNECTIVITY, "Toque na chave para ligar ou desligar.");
+                  } else if (c.matches("(ligar|liga|desligar|desliga|abrir|abre)( o)? bluetooth")) {
+                      painel(Settings.ACTION_BLUETOOTH_SETTINGS, "Toque na chave do Bluetooth.");
+                  } else if (c.matches("(abrir|abre|abra)( a)? camera")) {
+                      painel(MediaStore.INTENT_ACTION_STILL_IMAGE_CAMERA, "Abrindo a câmera.");
+                  } else if (c.matches("(ligar|liga|ligue) (para |pro )?[0-9 ]{3,}")) {
+                      startActivity(new Intent(Intent.ACTION_DIAL, Uri.parse("tel:" + c.replaceAll("[^0-9]", ""))));
+                      responder("Confira o número e toque em ligar.");
+                  } else if (c.matches("(pesquisar|pesquisa|pesquise) .+")) {
+                      startActivity(new Intent(Intent.ACTION_VIEW, Uri.parse("https://www.google.com/search?q="
+                          + Uri.encode(c.substring(c.indexOf(' ') + 1)))));
+                      responder("Pesquisando.");
+                  } else if (c.matches("que horas sao|horas")) {
+                      responder("Agora são " + new SimpleDateFormat("HH:mm").format(new Date()));
+                  } else if (c.matches("que dia e hoje|data")) {
+                      responder("Hoje é " + new SimpleDateFormat("EEEE, d 'de' MMMM 'de' yyyy", new Locale("pt", "BR")).format(new Date()));
+                  } else if (c.matches("bateria|como esta a bateria")) {
+                      int n = getSystemService(BatteryManager.class).getIntProperty(BatteryManager.BATTERY_PROPERTY_CAPACITY);
+                      responder("Bateria em " + n + " por cento. Aparelho " + Build.MODEL + ".");
+                  } else if (c.matches("^(abrir|abre|abra) .+")) {
+                      abrir(c.replaceFirst("^\\S+ (o |a )?", ""));
+                  } else if (timer.matches()) {
+                      relogio(new Intent(AlarmClock.ACTION_SET_TIMER)
+                          .putExtra(AlarmClock.EXTRA_LENGTH, Integer.parseInt(timer.group(1)) * 60));
+                  } else if (lembrete.matches() && Integer.parseInt(lembrete.group(1)) < 24) {
+                      int min = lembrete.group(2) == null ? 0 : Integer.parseInt(lembrete.group(2));
+                      relogio(new Intent(AlarmClock.ACTION_SET_ALARM)
+                          .putExtra(AlarmClock.EXTRA_HOUR, Integer.parseInt(lembrete.group(1)))
+                          .putExtra(AlarmClock.EXTRA_MINUTES, min)
+                          .putExtra(AlarmClock.EXTRA_MESSAGE, lembrete.group(3)));
+                  } else if (plano(this) == 1 && c.matches("(abrir|abre|abra|liga|ligar|ligue|desliga|desligar|apaga|apagar|acende|acender|timer|cronometro|alarme|lembrete|aumenta|abaixa|diminui|pausa|pausar|toca|tocar|proxima|pular|pesquisar|bateria|lanterna)\\b.*")) {
+                  responder("No plano grátis eu só converso. Toque em Planos para liberar as funções do celular.");
+              } else if (plano(this) < 25 && c.matches("(abrir|abre|abra|timer|cronometro|alarme|lembrete|aumenta|abaixa|diminui|pausa|pausar|toca|tocar|proxima|pular|ligar para|pesquisar|liga o|ligar o|ligar bluetooth|ligar wifi).*")
+                      && !c.contains("lanterna")) {
+                  responder("Isso faz parte do plano de 25 reais.");
+              } else if (c.equals("limpar conversa")) {
+                      confirmarLimpeza();
+                  } else if (conta(frase) != null) {
+                      responder("O resultado é " + conta(frase));
+                  } else {
+                      perguntar();
+                  }
+              }
+          
+
+              private void lanterna(boolean ligar) {
+                  try {
+                      CameraManager cm = getSystemService(CameraManager.class);
+                      for (String id : cm.getCameraIdList()) {
+                          if (Boolean.TRUE.equals(cm.getCameraCharacteristics(id).get(CameraCharacteristics.FLASH_INFO_AVAILABLE))) {
+                              cm.setTorchMode(id, ligar);
+                              responder(ligar ? "Lanterna ligada." : "Lanterna desligada.");
+                              return;
+                          }
+                      }
+                      responder("Este aparelho não tem lanterna.");
+                  } catch (Exception e) { responder("Não consegui usar a lanterna."); }
+              }
+
+              private void volume(int direcao, String resposta) {
+                  getSystemService(AudioManager.class)
+                      .adjustStreamVolume(AudioManager.STREAM_MUSIC, direcao, AudioManager.FLAG_SHOW_UI);
+                  responder(resposta);
+              }
+
+              private void painel(String acao, String resposta) {
+                  try { startActivity(new Intent(acao)); responder(resposta); }
+                  catch (Exception e) { responder("Este aparelho não abriu essa função."); }
+              }
+
+              private void relogio(Intent i) {
+                  try { startActivity(i); responder("Confira e confirme no relógio."); }
+                  catch (Exception e) { responder("Não consegui abrir o relógio."); }
+              }
+          
+              static String conta(String c) {
+                  String e = c.toLowerCase().replaceAll("[?!.= ]+$", "")
+                      .replaceFirst("^(sexta[- ]feira|friday)[, ]*", "")
+                      .replaceFirst("^(quanto é|quanto e|quanto dá|quanto da|calcule|calcula) ", "")
+                      .replace("mais", "+").replace("menos", "-").replace("vezes", "*").replace("x", "*")
+                      .replace("dividido por", "/").replace("÷", "/").replace("×", "*")
+                      .replace(",", ".").replace(" ", "");
+                  if (!e.matches("-?\\d+(\\.\\d+)?([-+*/]\\d+(\\.\\d+)?)+")) return null;
+                  double total = 0;
+                  for (String parcela : e.split("(?<=\\d)(?=[-+])")) {
+                      double v = 1;
+                      char op = '*';
+                      Matcher m = Pattern.compile("([*/]?)([-+]?\\d+(?:\\.\\d+)?)").matcher(parcela);
+                      while (m.find()) {
+                          if (!m.group(1).isEmpty()) op = m.group(1).charAt(0);
+                          double n = Double.parseDouble(m.group(2));
+                          v = op == '/' ? v / n : v * n;
+                      }
+                      total += v;
+                  }
+                  if (Double.isNaN(total) || Double.isInfinite(total)) return "indefinido, não dá para dividir por zero";
+                  return new DecimalFormat("0.######", new DecimalFormatSymbols(new Locale("pt", "BR"))).format(total);
+              }
+
+              @Override protected void onStop() {
+                  super.onStop();
+                  NotificationManager nm = getSystemService(NotificationManager.class);
+                  nm.createNotificationChannel(new NotificationChannel("atalho", "Atalho", NotificationManager.IMPORTANCE_LOW));
+                  PendingIntent voltar = PendingIntent.getActivity(this, 0,
+                      new Intent(this, MainActivity.class), PendingIntent.FLAG_IMMUTABLE);
+                  nm.notify(1, new Notification.Builder(this, "atalho")
+                      .setSmallIcon(android.R.drawable.ic_btn_speak_now)
+                      .setContentTitle("Sexta-feira")
+                      .setContentText("Toque para voltar")
+                      .setContentIntent(voltar)
+                      .setOngoing(true)
+                      .build());
+              }
+
+              private void alternarEscuta() {
+                  if (plano() < 2) { responder("Sempre ouvindo é do plano Completo."); mostrarPlanos(); return; }
+                  if (checkSelfPermission("android.permission.RECORD_AUDIO") != PackageManager.PERMISSION_GRANTED) {
+                      requestPermissions(new String[]{"android.permission.RECORD_AUDIO"}, 4);
+                  } else if (Escuta.ligada) {
+                      stopService(new Intent(this, Escuta.class));
+                      situacao("ESCUTA DESLIGADA", 0);
+                  } else {
+                      voz.stop();
+                      startForegroundService(new Intent(this, Escuta.class));
+                      situacao("SEMPRE OUVINDO", 1);
+                  }
+              }
+              
+              private int plano() { return dados.getInt("plano", 0); }
+
+              private String aparelho() {
+                  return Settings.Secure.getString(getContentResolver(), Settings.Secure.ANDROID_ID);
+              }
+
+              private String resumo(String t) {
+                  try {
+                      StringBuilder x = new StringBuilder();
+                      for (byte b : java.security.MessageDigest.getInstance("SHA-256").digest(t.getBytes("UTF-8")))
+                          x.append(String.format("%02x", b));
+                      return x.toString();
+                  } catch (Exception e) { return ""; }
+              }
+
+              private String gerar(String id, int plano) {
+                  return resumo("849b8ea0ff07fb338fd7b2e5ead719f4|" + id.trim().toLowerCase() + "|" + plano).substring(0, 8).toUpperCase();
+              }
+
+              private void mostrarPlanos() {
+                  String[] opcoes = {"Básico - R$ 15", "Completo - R$ 25", "Já tenho um código"};
+                  new AlertDialog.Builder(this).setTitle("Escolha sua versão")
+                      .setItems(opcoes, (d, i) -> {
+                          if (i == 2) { digitarCodigo(); return; }
+                          TextView t = rotulo(17, Color.WHITE);
+                          t.setTextIsSelectable(true);
+                          t.setText((i == 0 ? "Básico (R$ 15): conversa, contas, horas, lanterna, volume e abrir apps."
+                              : "Completo (R$ 25): tudo do Básico, mais sempre ouvindo, alarmes, timers, ligações e pesquisa.")
+                              + "\n\nPague ao vendedor e envie este ID:\n" + aparelho());
+                          new AlertDialog.Builder(this).setView(t)
+                              .setPositiveButton("Digitar código", (a, b) -> digitarCodigo())
+                              .setNegativeButton("Fechar", null).show();
+                      }).show();
+              }
+
+              private void digitarCodigo() {
+                  EditText e = new EditText(this);
+                  e.setHint("Código de liberação");
+                  new AlertDialog.Builder(this).setView(e)
+                      .setPositiveButton("Liberar", (d, w) -> {
+                          String c = e.getText().toString().trim().toUpperCase();
+                          int p = c.equals(gerar(aparelho(), 2)) ? 2 : c.equals(gerar(aparelho(), 1)) ? 1 : 0;
+                          if (p == 0) { responder("Código inválido."); return; }
+                          dados.edit().putInt("plano", p).apply();
+                          responder("Plano liberado.");
+                      }).setNegativeButton("Cancelar", null).show();
+              }
+
+              private void administrador() {
+                  EditText senha = new EditText(this);
+                  senha.setInputType(InputType.TYPE_CLASS_NUMBER | InputType.TYPE_NUMBER_VARIATION_PASSWORD);
+                  new AlertDialog.Builder(this).setTitle("ADM").setView(senha)
+                      .setPositiveButton("Entrar", (d, w) -> {
+                          if (!resumo(senha.getText().toString()).equals("a4f33b77b73337f0f6bd766dd9278ffe0c91fde9f28b200367388a66b9ec1127")) return;
+                          dados.edit().putInt("plano", 2).apply();
+                          EditText id = new EditText(this);
+                          id.setHint("ID do cliente");
+                          new AlertDialog.Builder(this).setTitle("Gerar código").setView(id)
+                              .setPositiveButton("Completo", (a, b) -> entregar(id.getText().toString(), 2))
+                              .setNeutralButton("Básico", (a, b) -> entregar(id.getText().toString(), 1))
+                              .setNegativeButton("Fechar", null).show();
+                      }).show();
+              }
+
+              private void entregar(String id, int plano) {
+                  if (id.trim().isEmpty()) return;
+                  TextView t = rotulo(28, Color.WHITE);
+                  t.setTextIsSelectable(true);
+                  t.setText(gerar(id, plano));
+                  new AlertDialog.Builder(this).setTitle("Código do cliente").setView(t)
+                      .setPositiveButton("Pronto", null).show();
+              }
+
+              static int plano(Context c) {
+                  return c.getSharedPreferences("friday", MODE_PRIVATE).getInt("plano", 0);
+              }
+
+              private String idAparelho() {
+                  String id = Settings.Secure.getString(getContentResolver(), Settings.Secure.ANDROID_ID);
+                  return (id + "00000000").substring(0, 8).toUpperCase(Locale.ROOT);
+              }
+
+              private String codigoDe(String id, int plano) {
+                  try {
+                      byte[] h = java.security.MessageDigest.getInstance("SHA-256")
+                          .digest(("3320121202:" + id + ":" + plano).getBytes("UTF-8"));
+                      return String.format(Locale.ROOT, "%02X%02X%02X%02X", h[0], h[1], h[2], h[3]);
+                  } catch (Exception e) { throw new RuntimeException(e); }
+              }
+
+              private void liberar(int plano) {
+                  dados.edit().putInt("plano", plano).apply();
+                  recreate();
+              }
+
+              private void telaPagamento() {
+                  LinearLayout l = coluna();
+                  l.setBackgroundColor(0xFF020817);
+                  l.setGravity(Gravity.CENTER);
+                  l.setPadding(60, 60, 60, 60);
+                  TextView titulo = rotulo(28, 0xFF38E1FF);
+                  titulo.setText("Sexta-feira");
+                  int[] toques = {0};
+                  titulo.setOnClickListener(v -> { if (++toques[0] == 5) { toques[0] = 0; administrador(); } });
+                  TextView info = rotulo(17, 0xFFCFE4FF);
+                  info.setTextIsSelectable(true);
+                  info.setText("Plano Básico: R$ 15\nConversa, contas, horas, lanterna e botão Sempre ouvindo.\n\n"
+                      + "Plano Completo: R$ 25\nTudo isso, mais abrir apps, alarmes, música e ativação por voz.\n\n"
+                      + "Pague e envie este número: " + idAparelho());
+                  EditText campo = new EditText(this);
+                  campo.setHint("Código de liberação");
+                  campo.setTextColor(Color.WHITE);
+                  campo.setHintTextColor(0xFF6B86B0);
+                  l.addView(titulo);
+                  l.addView(info);
+                  l.addView(campo);
+                  l.addView(botao("Usar de graça (só conversa)", v -> liberar(1)));
+                  l.addView(botao("Liberar", v -> {
+                      String d = campo.getText().toString().trim().toUpperCase(Locale.ROOT);
+                      if (d.equals(codigoDe(idAparelho(), 15))) liberar(15);
+                      else if (d.equals(codigoDe(idAparelho(), 25))) liberar(25);
+                      else campo.setError("Código inválido");
+                  }));
+                  tela = l;
+                  setContentView(l);
+              }
+
+              private void administrador() {
+                  EditText senha = new EditText(this);
+                  senha.setInputType(InputType.TYPE_CLASS_NUMBER | InputType.TYPE_NUMBER_VARIATION_PASSWORD);
+                  new AlertDialog.Builder(this).setTitle("Administrador").setView(senha)
+                      .setPositiveButton("Entrar", (d, w) -> {
+                          if (senha.getText().toString().equals("3320121202")) gerar();
+                      }).show();
+              }
+
+              private void gerar() {
+                  EditText id = new EditText(this);
+                  id.setHint("Número do cliente");
+                  new AlertDialog.Builder(this).setTitle("Gerar código").setView(id)
+                      .setPositiveButton("Códigos", (d, w) -> {
+                          String n = id.getText().toString().trim().toUpperCase(Locale.ROOT);
+                          TextView t = rotulo(20, Color.WHITE);
+                          t.setTextIsSelectable(true);
+                          t.setText("R$ 15: " + codigoDe(n, 15) + "\nR$ 25: " + codigoDe(n, 25));
+                          new AlertDialog.Builder(this).setView(t).setPositiveButton("Fechar", null).show();
+                      })
+                      .setNeutralButton("Liberar o meu", (d, w) -> liberar(25))
+                      .show();
+              }
+
+              private void pedirChave() {
+                  EditText e = new EditText(this);
+                  e.setHint("Cole a chave do Google AI Studio");
+                  e.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_PASSWORD);
+                  new AlertDialog.Builder(this).setTitle("Chave da IA").setView(e)
+                      .setPositiveButton("Salvar", (d, w) -> dados.edit().putString("chave", e.getText().toString().trim()).apply())
+                      .setNegativeButton("Cancelar", null).show();
+              }
+          
+              private void confirmarLimpeza() {
+                  if (ocupado) return;
+                  new AlertDialog.Builder(this).setMessage("Apagar a conversa?")
+                      .setPositiveButton("Apagar", (d, w) -> {
+                          historico = new JSONArray();
+                          dados.edit().remove("historico").apply();
+                          mostrar();
+                      }).setNegativeButton("Cancelar", null).show();
+              }
+          
+              private void registrar(String quem, String texto) {
+                  try {
+                      historico.put(new JSONObject().put("role", quem)
+                          .put("parts", new JSONArray().put(new JSONObject().put("text", texto))));
+                      while (historico.length() > 40) historico.remove(0);
+                  } catch (JSONException e) { return; }
+                  dados.edit().putString("historico", historico.toString()).apply();
+                  mostrar();
+              }
+          
+              private void mostrar() {
+                  StringBuilder s = new StringBuilder();
+                  for (int i = 0; i < historico.length(); i++) {
+                      JSONObject m = historico.optJSONObject(i);
+                      s.append("user".equals(m.optString("role")) ? "Você: " : "F.R.I.D.A.Y.: ")
+                       .append(m.optJSONArray("parts").optJSONObject(0).optString("text")).append("\n\n");
+                  }
+                  conversa.setText(s);
+                  rolagem.post(() -> rolagem.fullScroll(View.FOCUS_DOWN));
+              }
+          
+              private void responder(String s) {
+                  registrar("model", s);
+                  situacao("RESPONDENDO", 1);
+                  voz.speak(s.replaceAll("[*#`_]", ""), TextToSpeech.QUEUE_FLUSH, null, "f");
+              }
+          
+              private void perguntar() {
+                  String chave = dados.getString("chave", "");
+                  if (chave.isEmpty()) { responder("Toque em Chave e cole sua chave de IA."); return; }
+                  ocupado = true;
+                  situacao("PENSANDO", 1.5f);
+                  String corpo;
+                  try {
+                      String regras = "Você é a F.R.I.D.A.Y., assistente pessoal. Responda em português do Brasil, "
+                          + "de forma objetiva, educada e analítica. Aponte erros e sugira melhorias. "
+                          + "Você não controla o celular por conta própria: nunca diga que executou uma ação. ";
+                      corpo = new JSONObject()
+                          .put("system_instruction", new JSONObject().put("parts",
+                              new JSONArray().put(new JSONObject().put("text", regras))))
+                          .put("contents", historico).toString();
+                  } catch (JSONException e) { ocupado = false; return; }
+                  new Thread(() -> {
+                          String[] modelos = {"gemini-3.5-flash-lite", "gemini-3.8-flash"};
+                          String r = "Erro";
+                          for (int t = 0; t < 4 && r.startsWith("Erro"); t++) {
+                              if (t > 0) SystemClock.sleep(2000);
+                              r = chamar(modelos[t % 2], chave, corpo);
+                              if (r.matches("Erro (400|401|403).*")) break;
+                          }
+                          String fim = r;
+                          runOnUiThread(() -> {
+                              ocupado = false;
+                              if (fim.startsWith("Erro")) {
+                                  situacao(fim, 0);
+                                  Toast.makeText(this, fim, Toast.LENGTH_LONG).show();
+                              } else responder(fim);
+                          });
+                      }).start();
+              }
+
+              static String chamar(String modelo, String chave, String corpo) {
+                  try {
+                      HttpURLConnection h = (HttpURLConnection) new URL(
+                          "https://generativelanguage.googleapis.com/v1beta/models/" + modelo + ":generateContent").openConnection();
+                      h.setConnectTimeout(20000);
+                      h.setReadTimeout(60000);
+                      h.setDoOutput(true);
+                      h.setRequestProperty("Content-Type", "application/json");
+                      h.setRequestProperty("x-goog-api-key", chave);
+                      try (OutputStream o = h.getOutputStream()) { o.write(corpo.getBytes("UTF-8")); }
+                      int codigo = h.getResponseCode();
+                      if (codigo != 200) return "Erro " + codigo + (codigo == 429 ? ": limite gratuito atingido, espere um pouco." : codigo == 503 ? ": IA ocupada, tente de novo." : ": confira a chave.");
+                      try (Scanner s = new Scanner(h.getInputStream(), "UTF-8").useDelimiter("\\A")) {
+                          JSONArray partes = new JSONObject(s.next()).getJSONArray("candidates")
+                              .getJSONObject(0).getJSONObject("content").getJSONArray("parts");
+                          StringBuilder t = new StringBuilder();
+                          for (int i = 0; i < partes.length(); i++) t.append(partes.getJSONObject(i).optString("text"));
+                          return t.toString().trim();
+                      }
+                  } catch (Exception e) {
+                      return "Erro de conexão: " + e.getClass().getSimpleName();
+                  }
+              }
+          
+              private void abrir(String nome) {
+                  PackageManager pm = getPackageManager();
+                  Intent i = new Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER);
+                  String achado = null, titulo = null;
+                  for (ResolveInfo a : pm.queryIntentActivities(i, 0)) {
+                      String n = a.loadLabel(pm).toString();
+                      String l = limpar(n);
+                      if (l.equals(nome) || (achado == null && l.contains(nome))) {
+                          achado = a.activityInfo.packageName;
+                          titulo = n;
+                          if (l.equals(nome)) break;
+                      }
+                  }
+                  if (achado == null) { responder("Não achei o aplicativo " + nome); return; }
+                  responder("Abrindo " + titulo);
+                  startActivity(pm.getLaunchIntentForPackage(achado));
+              }
+          
+              @Override protected void onDestroy() { voz.shutdown(); super.onDestroy(); }
+          }
+          
+          class Orbe extends View {
+              float energia = 0;
+              private float t = 0;
+              private final Paint p = new Paint(Paint.ANTI_ALIAS_FLAG);
+              Orbe(Context c) { super(c); }
+              @Override protected void onDraw(Canvas c) {
+                  float x = getWidth() / 2f, y = getHeight() / 2f;
+                  float r = Math.min(x, y) * 0.62f;
+                  if (r <= 0) return;
+                  t += 0.012f + energia * 0.04f;
+                  energia *= 0.985f;
+                  p.setShader(new RadialGradient(x, y, r * 1.4f, 0x991E78FF, 0x00020817, Shader.TileMode.CLAMP));
+                  c.drawCircle(x, y, r * 1.4f, p);
+                  p.setShader(null);
+                  int n = 900;
+                  for (int i = 0; i < n; i++) {
+                      double h = 1 - 2.0 * (i + 0.5) / n;
+                      double q = Math.sqrt(1 - h * h), a = i * 2.39996 + t;
+                      double px = q * Math.cos(a), pz = q * Math.sin(a);
+                      double onda = 1 + (0.13 + energia * 0.15) * Math.sin(4 * h + t * 3) * Math.cos(3 * px + t * 2);
+                      float f = (float) ((pz + 1) / 2);
+                      p.setColor(Color.argb(60 + (int) (195 * f), 40 + (int) (110 * f), 130 + (int) (110 * f), 255));
+                      c.drawCircle(x + (float) (px * r * onda), y + (float) (h * r * onda), 2 + 3 * f, p);
+                  }
+                  p.setColor(0x664C9BFF);
+                  for (int i = 0; i < 90; i++) {
+                      double a = i * Math.PI / 45;
+                      c.drawCircle(x + (float) Math.cos(a) * r * 1.35f, y + (float) Math.sin(a) * r * 1.35f, 3, p);
+                  }
+                  postInvalidateOnAnimation();
+              }
+          }
+          EOF
+          cat > app/src/main/java/br/sextafeira/Escuta.java <<'EOF'
+          package br.sextafeira;
+          import android.app.*;
+          import android.content.*;
+          import android.content.pm.PackageManager;
+          import android.content.pm.ServiceInfo;
+          import android.hardware.camera2.*;
+          import android.media.AudioManager;
+          import android.os.*;
+          import android.speech.*;
+          import android.speech.tts.TextToSpeech;
+          import android.speech.tts.UtteranceProgressListener;
+          import org.json.*;
+          import java.text.SimpleDateFormat;
+          import java.util.*;
+          
+          public class Escuta extends Service implements RecognitionListener {
+              static boolean ligada = false;
+              private final Handler fila = new Handler(Looper.getMainLooper());
+              private final Runnable escutar = this::escutar;
+              private SpeechRecognizer ouvido;
+              private TextToSpeech voz;
+              private boolean aguardando = false;
+              private PowerManager.WakeLock acordado;
+              private boolean ativo = false;
+          
+              @Override public IBinder onBind(Intent i) { return null; }
+          
+              @Override public int onStartCommand(Intent i, int f, int id) {
+                  if (i == null || "parar".equals(i.getAction())) { stopSelf(); return START_NOT_STICKY; }
+                  NotificationManager nm = getSystemService(NotificationManager.class);
+                  nm.createNotificationChannel(new NotificationChannel("escuta", "Escuta", NotificationManager.IMPORTANCE_LOW));
+                  PendingIntent parar = PendingIntent.getService(this, 1,
+                      new Intent(this, Escuta.class).setAction("parar"), PendingIntent.FLAG_IMMUTABLE);
+                  Notification n = new Notification.Builder(this, "escuta")
+                      .setSmallIcon(android.R.drawable.ic_btn_speak_now)
+                      .setContentTitle("Sexta-feira está ouvindo")
+                      .setContentText("Toque aqui para parar")
+                      .setContentIntent(parar).build();
+                  if (Build.VERSION.SDK_INT >= 29) startForeground(2, n, ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE);
+                  else startForeground(2, n);
+                  if (ligada) return START_NOT_STICKY;
+                  ligada = true;
+                  ativo = MainActivity.plano(this) < 25;
+                  acordado = getSystemService(PowerManager.class).newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "sexta:escuta");
+                  acordado.acquire(4 * 60 * 60 * 1000L);
+                  ouvido = SpeechRecognizer.createSpeechRecognizer(this);
+                  ouvido.setRecognitionListener(this);
+                  voz = new TextToSpeech(this, s -> {
+                      if (s != TextToSpeech.SUCCESS) return;
+                      voz.setLanguage(new Locale("pt", "BR"));
+                      voz.setOnUtteranceProgressListener(new UtteranceProgressListener() {
+                          @Override public void onStart(String u) {}
+                          @Override public void onDone(String u) { depois(400); }
+                          @Override public void onError(String u) { depois(400); }
+                      });
+                      if (ativo) falar("Estou ouvindo."); else depois(0);
+                  });
+                  return START_NOT_STICKY;
+              }
+          
+              private void depois(long ms) {
+                  fila.removeCallbacks(escutar);
+                  fila.postDelayed(escutar, ms);
+              }
+          
+              private void escutar() {
+                  if (!ligada || voz.isSpeaking()) return;
+                  Intent i = new Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH);
+                  i.putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM);
+                  i.putExtra(RecognizerIntent.EXTRA_LANGUAGE, "pt-BR");
+                  ouvido.cancel();
+                  ouvido.startListening(i);
+              }
+          
+              private void falar(String s) {
+                  voz.speak(s.replaceAll("[*#`_]", ""), TextToSpeech.QUEUE_FLUSH, null, "e");
+              }
+          
+              @Override public void onResults(Bundle b) {
+                  ArrayList<String> r = b.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION);
+                  if (r == null || r.isEmpty()) { depois(500); return; }
+                  String frase = r.get(0);
+                  String c = MainActivity.limpar(frase);
+                  int p = c.indexOf("sexta feira");
+                  if (p >= 0) c = c.substring(p + 11).trim();
+                  else if (!aguardando) { depois(300); return; }
+                  aguardando = false;
+                  if (!ativo) {
+                      if (c.startsWith("ativar")) { ativo = true; falar("Ativada."); }
+                      else depois(300);
+                      return;
+                  }
+                  if (c.isEmpty()) { aguardando = true; falar("Sim?"); return; }
+                  atender(c, frase.toLowerCase().replaceFirst("^.*sexta[- ]feira[, ]*", ""));
+              }
+          
+              private void atender(String c, String original) {
+                  String conta = MainActivity.conta(original);
+                  if (conta != null) falar("O resultado é " + conta);
+                  else if (c.contains("que horas")) falar("Agora são " + new SimpleDateFormat("HH:mm").format(new Date()));
+                  else if (c.contains("lanterna")) lanterna(!c.matches(".*\\b(desliga|desligar|desligue|apaga|apagar|apague)\\b.*"));
+                  else if (c.matches("(aumenta|aumentar|aumente|abaixa|abaixar|abaixe|diminui|diminuir|diminua)( o)? (volume|som)")) {
+                      getSystemService(AudioManager.class).adjustStreamVolume(AudioManager.STREAM_MUSIC,
+                          c.startsWith("aument") ? AudioManager.ADJUST_RAISE : AudioManager.ADJUST_LOWER, 0);
+                      falar("Volume ajustado.");
+                  } else if (c.matches("(parar de ouvir|pare de ouvir|desativar)")) stopSelf();
+                  else if (c.matches("(abrir|abre|abra) .+")) {
+                      if (MainActivity.plano(this) < 25) falar("Isso faz parte do plano de 25 reais.");
+                      else if (MainActivity.visivel) abrir(c.replaceFirst("^\\S+ (o |a )?", ""));
+                      else falar("Só consigo abrir aplicativos com a minha tela aberta.");
+                  }
+                  else perguntar(original);
+              }
+          
+              private void abrir(String nome) {
+                  PackageManager pm = getPackageManager();
+                  Intent i = new Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER);
+                  for (android.content.pm.ResolveInfo a : pm.queryIntentActivities(i, 0)) {
+                      String n = a.loadLabel(pm).toString();
+                      if (MainActivity.limpar(n).contains(nome)) {
+                          falar("Abrindo " + n);
+                          startActivity(pm.getLaunchIntentForPackage(a.activityInfo.packageName));
+                          return;
+                      }
+                  }
+                  falar("Não achei o aplicativo " + nome);
+              }
+
+              private void lanterna(boolean ligar) {
+                  try {
+                      CameraManager cm = getSystemService(CameraManager.class);
+                      for (String id : cm.getCameraIdList()) {
+                          if (Boolean.TRUE.equals(cm.getCameraCharacteristics(id).get(CameraCharacteristics.FLASH_INFO_AVAILABLE))) {
+                              cm.setTorchMode(id, ligar);
+                              falar(ligar ? "Lanterna ligada." : "Lanterna desligada.");
+                              return;
+                          }
+                      }
+                      falar("Não achei a lanterna.");
+                  } catch (Exception e) { falar("Não consegui usar a lanterna."); }
+              }
+          
+              private void perguntar(String pergunta) {
+                  String chave = getSharedPreferences("friday", MODE_PRIVATE).getString("chave", "");
+                  if (chave.isEmpty()) { falar("Falta a chave da inteligência artificial."); return; }
+                  String corpo;
+                  try {
+                      corpo = new JSONObject()
+                          .put("system_instruction", new JSONObject().put("parts", new JSONArray().put(new JSONObject()
+                              .put("text", "Você é a Sexta-feira. Responda em português do Brasil, em no máximo três frases."))))
+                          .put("contents", new JSONArray().put(new JSONObject().put("role", "user")
+                              .put("parts", new JSONArray().put(new JSONObject().put("text", pergunta)))))
+                          .toString();
+                  } catch (JSONException e) { depois(500); return; }
+                  new Thread(() -> {
+                      String r = MainActivity.chamar("gemini-3.5-flash-lite", chave, corpo);
+                      fila.post(() -> { if (ligada) falar(r); });
+                  }).start();
+              }
+          
+              @Override public void onError(int erro) { depois(1500); }
+              @Override public void onReadyForSpeech(Bundle b) {}
+              @Override public void onBeginningOfSpeech() {}
+              @Override public void onRmsChanged(float v) {}
+              @Override public void onBufferReceived(byte[] b) {}
+              @Override public void onEndOfSpeech() {}
+              @Override public void onPartialResults(Bundle b) {}
+              @Override public void onEvent(int t, Bundle b) {}
+          
+              @Override public void onDestroy() {
+                  ligada = false;
+                  fila.removeCallbacks(escutar);
+                  if (ouvido != null) ouvido.destroy();
+                  if (voz != null) voz.shutdown();
+                  if (acordado != null && acordado.isHeld()) acordado.release();
+                  super.onDestroy();
+              }
+          }
+          EOF
+      - name: Compilar
+        run: gradle :app:assembleDebug
+      - uses: actions/upload-artifact@v4
+        with:
+          name: sexta-feira-apk
+          path: app/build/outputs/apk/debug/app-debug.apk
